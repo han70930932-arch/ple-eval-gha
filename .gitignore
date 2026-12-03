@@ -1,0 +1,14 @@
+# Secrets and local env files — never commit. The workflow writes
+# kit/local.env from GitHub Secrets at run time.
+*.env
+local.env
+
+# Eval outputs are recovered from GitHub Actions artifacts, not committed.
+kit/runs/
+my-harness-ds/artifacts/
+
+# Python / uv / node scratch
+__pycache__/
+*.pyc
+.venv/
+node_modules/
