@@ -1,0 +1,149 @@
+name: PLE dev-set eval (DeepSeek scratch harness)
+
+on:
+  workflow_dispatch:
+    inputs:
+      only_batch:
+        description: "Run only this batch (a name from batches.json); leave empty to run all batches serially"
+        required: false
+        default: ""
+        type: string
+
+permissions:
+  contents: read
+
+env:
+  GATE_BASE_URL: ${{ vars.PLE_GATE_BASE_URL || 'https://gate.chuangda.abrdns.com:8443' }}
+  HARBOR_VERSION: "0.20.0"
+
+concurrency:
+  group: ple-eval
+  cancel-in-progress: false
+
+jobs:
+  gate-check:
+    name: Gate health check
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: Probe gate (expect 401 without key, 200 with key)
+        env:
+          PLE_GATE_KEY: ${{ secrets.PLE_GATE_KEY }}
+        run: |
+          set -u
+          if [ -z "${PLE_GATE_KEY:-}" ]; then
+            echo "::error::Repository secret PLE_GATE_KEY is not set."
+            exit 1
+          fi
+          ok=0
+          for i in 1 2 3; do
+            code_no_key=$(curl -s -o /dev/null -w '%{http_code}' --max-time 30 "$GATE_BASE_URL/v1/models" || echo 000)
+            code_key=$(curl -s -o /dev/null -w '%{http_code}' --max-time 30 -H "Authorization: Bearer $PLE_GATE_KEY" "$GATE_BASE_URL/v1/models" || echo 000)
+            echo "attempt $i: no-key HTTP $code_no_key, with-key HTTP $code_key (want 401 / 200)"
+            if [ "$code_no_key" = "401" ] && [ "$code_key" = "200" ]; then ok=1; break; fi
+            sleep 20
+          done
+          if [ "$ok" != "1" ]; then
+            echo "::error::Gate chain unhealthy."
+            exit 1
+          fi
+          echo "Gate healthy: 401 without key, 200 with key."
+
+  plan:
+    name: Plan batches
+    needs: gate-check
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    outputs:
+      matrix: ${{ steps.plan.outputs.matrix }}
+    steps:
+      - uses: actions/checkout@v4
+      - id: plan
+        name: Build batch matrix from batches.json
+        env:
+          ONLY_BATCH: ${{ inputs.only_batch }}
+        run: |
+          if [ -n "$ONLY_BATCH" ]; then
+            matrix=$(jq -c --arg b "$ONLY_BATCH" '{include: [.batches[] | select(.name == $b) | {name: .name, tasks: (.tasks | join(","))}]}' batches.json)
+            count=$(echo "$matrix" | jq '.include | length')
+            if [ "$count" != "1" ]; then
+              echo "::error::Unknown batch."
+              exit 1
+            fi
+          else
+            matrix=$(jq -c '{include: [.batches[] | {name: .name, tasks: (.tasks | join(","))}]}' batches.json)
+          fi
+          echo "matrix=$matrix" >> "$GITHUB_OUTPUT"
+          echo "$matrix" | jq .
+
+  eval:
+    name: Eval ${{ matrix.name }}
+    needs: plan
+    runs-on: ubuntu-latest
+    timeout-minutes: 350
+    strategy:
+      fail-fast: false
+      max-parallel: 1
+      matrix: ${{ fromJSON(needs.plan.outputs.matrix) }}
+    steps:
+      - uses: actions/checkout@v4
+      - name: Free disk space
+        run: |
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL || true
+          sudo docker image prune -af || true
+          df -h /
+      - name: Install uv and Harbor 0.20.0
+        run: |
+          curl -LsSf https://astral.sh/uv/install.sh | sh
+          echo "$HOME/.local/bin" >> "$GITHUB_PATH"
+          export PATH="$HOME/.local/bin:$PATH"
+          uv tool install "harbor==$HARBOR_VERSION" --with websockets
+          docker info --format 'docker server {{.ServerVersion}}'
+      - name: Write kit/local.env from secrets (values never printed)
+        env:
+          PLE_GATE_KEY: ${{ secrets.PLE_GATE_KEY }}
+          HF_TOKEN: ${{ secrets.HF_TOKEN }}
+        run: |
+          if [ -z "${PLE_GATE_KEY:-}" ]; then
+            echo "::error::Repository secret PLE_GATE_KEY is not set."
+            exit 1
+          fi
+          if [ -z "${HF_TOKEN:-}" ]; then
+            echo "::error::Repository secret HF_TOKEN is not set."
+            exit 1
+          fi
+          umask 077
+          {
+            printf 'MODEL_API_KEY=%s\n' "$PLE_GATE_KEY"
+            printf 'HF_TOKEN=%s\n' "$HF_TOKEN"
+          } > kit/local.env
+          echo "kit/local.env written from secrets (contents hidden)."
+      - name: Run eval batch ${{ matrix.name }}
+        id: eval
+        continue-on-error: true
+        working-directory: kit
+        run: |
+          uv run python eval/run.py ../my-harness-ds \
+            --env-file local.env \
+            --model-base-url "$GATE_BASE_URL/v1" \
+            --tasks "${{ matrix.tasks }}" \
+            --trials 1 \
+            --out "runs/${{ matrix.name }}"
+      - name: Upload batch results and exported artifacts
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: ple-eval-${{ matrix.name }}
+          path: |
+            kit/runs/${{ matrix.name }}/results.json
+            kit/runs/${{ matrix.name }}/export.json
+            kit/runs/${{ matrix.name }}/artifacts/**
+            kit/runs/${{ matrix.name }}/attempt*/harbor.log
+            my-harness-ds/artifacts/**
+          if-no-files-found: warn
+          retention-days: 30
+      - name: Mark job failed if the eval step failed
+        if: steps.eval.outcome == 'failure'
+        run: |
+          echo "::error::eval step failed for batch ${{ matrix.name }}."
+          exit 1
